@@ -138,6 +138,77 @@ export async function onRequest(context) {
   });
 }
 
+  // 🚨 2026-12-04 新增: GA4 (Google Analytics 4) 数据代理
+  // 背景: 站点已装 GA4 (G-LDXDLL377N), 但 analytics.google.com 需要翻墙,
+  //       本机和 ECS 都打不开 -> 走 Cloudflare 出站, 本机不翻墙也能拿真实流量数据。
+  //       用途: 真实用户数 / 平均停留时长 / 跳出率 (nginx 日志算不出来)
+  if (url.pathname === "/api/google-indexing/ga4/report" && request.method === "POST") {
+    try {
+      const body = await request.json();
+      const SA_JSON = JSON.parse(env.GOOGLE_SERVICE_ACCOUNT_JSON);
+      const token = await getAccessToken(SA_JSON, "https://www.googleapis.com/auth/analytics.readonly");
+      const propertyId = body.propertyId || env.GA4_PROPERTY_ID;
+      if (!propertyId) throw new Error("propertyId 必填 (或设置 GA4_PROPERTY_ID 环境变量)");
+
+      // 🚨 2026-12-04: GA4 analyticsdata API 的 startDate/endDate 是 YYYY-MM-DD,
+      //   但如果用 "30daysAgo" 这类相对日期要转成实际日期
+      let startDate = body.startDate;
+      let endDate = body.endDate;
+      if (!startDate || !endDate) {
+        endDate = body.endDate || new Date().toISOString().slice(0, 10);
+        const d = new Date(endDate);
+        d.setDate(d.getDate() - (body.days || 30));
+        startDate = d.toISOString().slice(0, 10);
+      }
+
+      const r = await fetch(
+        `https://analyticsdata.googleapis.com/v1beta/properties/${propertyId}:runReport`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify({
+            dateRanges: [{ startDate, endDate }],
+            dimensions: body.dimensions || [],
+            metrics: body.metrics || ["activeUsers", "sessions", "engagedSessions", "averageSessionDuration", "bounceRate", "screenPageViews"],
+            dimensionFilter: body.dimensionFilter || undefined,
+            limit: body.limit || 100,
+            orderBys: body.orderBys || undefined,
+          }),
+        }
+      );
+      const txt = await r.text();
+      return new Response(txt, {
+        status: r.status,
+        headers: { "Content-Type": "application/json", ...corsHeaders },
+      });
+    } catch (e) {
+      return new Response(JSON.stringify({ ok: false, error: e.message }), {
+        status: 500, headers: { "Content-Type": "application/json", ...corsHeaders },
+      });
+    }
+  }
+
+  // GA4 媒体属性列表 (用来找 propertyId)
+  if (url.pathname === "/api/google-indexing/ga4/properties" && request.method === "POST") {
+    try {
+      const SA_JSON = JSON.parse(env.GOOGLE_SERVICE_ACCOUNT_JSON);
+      const token = await getAccessToken(SA_JSON, "https://www.googleapis.com/auth/analytics.readonly");
+      const r = await fetch("https://analyticsadmin.googleapis.com/v1beta/properties", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const txt = await r.text();
+      return new Response(txt, {
+        status: r.status,
+        headers: { "Content-Type": "application/json", ...corsHeaders },
+      });
+    } catch (e) {
+      return new Response(JSON.stringify({ ok: false, error: e.message }), {
+        status: 500, headers: { "Content-Type": "application/json", ...corsHeaders },
+      });
+    }
+  }
+
 async function getAccessToken(sa, scope) {
   const header = { alg: "RS256", typ: "JWT" };
   const now = Math.floor(Date.now() / 1000);
